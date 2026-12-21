@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""InferSSD Studio: load a mixture-of-experts model whose experts stay on the SSD, chat with it, serve it.
+"""InferSSD Studio: download a mixture-of-experts model whose experts stay on the SSD, chat with it, serve it.
 
-A GTK window around one inferssd server (engine.py). The Chat tab is the chat app built into that
-server (llama.cpp's web UI); the Serve tab sets up and shows its OpenAI-compatible API.
+A GTK window around one inferssd server (engine.py): models and chats at the left (panels.py), the page in use
+in the middle (chatview.py, pages.py, and the Server page here), and live readings at the right.
 An unofficial app, not affiliated with WiCi AI, the authors of InferSSD.
 """
 
-import json
 import os
 import secrets
+import shlex
+import shutil
 import signal
 import sys
 import threading
@@ -19,25 +20,33 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-gi.require_version("WebKit", "6.0")
-from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, Gtk, WebKit  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GLibUnix, GObject, Gtk  # noqa: E402
+
+try:
+    gi.require_version("Secret", "1")
+    from gi.repository import Secret
+except (ImportError, ValueError):
+    Secret = None  # without libsecret, an access token lasts until the app closes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine import DATA_DIR, Engine, Settings, find_inferssd, find_models, inferssd_at, lan_address  # noqa: E402
+import style  # noqa: E402
+from apps import Server  # noqa: E402
+from chat import Chat, Chats  # noqa: E402
+from chatview import ChatPage  # noqa: E402
+from drivemap import DriveMap  # noqa: E402
+from engine import (DATA_DIR, SUPPORTED_ARCHITECTURES, USAGE_DIR, Engine, Settings, expert_layers,  # noqa: E402
+                    find_inferssd, find_models, inferssd_at, lan_address, model_shards)
+from hub import Downloads  # noqa: E402
+from pages import (AppsPage, EnginePage, ModelsPage, PreferencesDialog, Rows, background, count,  # noqa: E402
+                   gigabytes, row, tilde)
+from panels import MapPage, Rail, Readings  # noqa: E402
+from system import UsageLog, drives, machine  # noqa: E402
 
 APP_ID = "io.github.hammedrz.InferSSDStudio"
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 WEBSITE = "https://github.com/hammedrz/inferssd-studio"
 LOG_LIMIT = 300_000  # characters of server log kept in the window
 CPUS = os.cpu_count() or 8
-
-CSS = """
-.log-view { font-family: monospace; font-size: 9pt; padding: 8px; }
-.example-view { font-family: monospace; font-size: 9.5pt; padding: 10px; border-radius: 8px; }
-.status-ready { color: @success_color; }
-.status-busy { color: @accent_color; }
-.status-failed { color: @error_color; }
-"""
 
 
 def copy_button(get_text, window):
@@ -53,92 +62,198 @@ def copy_button(get_text, window):
 
 
 class Window(Adw.ApplicationWindow):
+    PAGES = (("chat", "Chat", "user-available-symbolic"), ("models", "Models", "drive-harddisk-solidstate-symbolic"),
+             ("map", "Drive map", "view-grid-symbolic"), ("apps", "Apps", "application-x-executable-symbolic"),
+             ("serve", "Server", "network-server-symbolic"), ("engine", "Engine", "applications-engineering-symbolic"))
+
     def __init__(self, app):
-        super().__init__(application=app, title="InferSSD Studio", default_width=1180, default_height=820)
+        super().__init__(application=app, title="InferSSD Studio", default_width=1360, default_height=860,
+                         width_request=360, height_request=360)
         self.settings = Settings.load()
         self.engine = Engine(lambda s, d: GLib.idle_add(self.on_engine_state, s, d), self.queue_log)
+        self.map = DriveMap()
+        self.chats = Chats(DATA_DIR / "chats")
         self.models = []
-        self.updating_models = False
-        self.web = None
+        self.support = SUPPORTED_ARCHITECTURES, False  # of the inferssd in use; refresh_models asks it
+        self.next_model = None  # to load once the one now loaded has stopped
+        self.building = False  # the engine is being replaced, so nothing can be loaded
         self.closing = False
+        self.preferences = None
         self.pending_log = []
         self.log_lock = threading.Lock()
+        self.usage = UsageLog(USAGE_DIR)
+        self.usage.update()
+        self.hub_token = os.environ.get("HF_TOKEN", "")
+        self.download_event = False  # a progress update is on its way to the main loop
+        self.download_states = None
+        self.inhibitor = 0
+        self.downloads = Downloads(DATA_DIR / "downloads.json", self.queue_downloads,
+                                   lambda d: GLib.idle_add(self.on_downloaded, d), lambda: self.hub_token)
+        self.styles = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.styles,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Adw.StyleManager.get_default().connect("notify::dark", self.on_dark)
+        self.apply_theme()
+        self.on_dark()
+        self.add_actions()
 
-        self.toasts = Adw.ToastOverlay()
-        toolbar = Adw.ToolbarView()
-        self.toasts.set_child(toolbar)
-        self.set_content(self.toasts)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120,
+                               overflow=Gtk.Overflow.HIDDEN, margin_start=4, margin_end=4, margin_bottom=8)
+        self.stack.add_css_class("sheet")
+        self.chat_page = ChatPage(self)
+        self.models_page = ModelsPage(self)
+        self.map_page = MapPage(self)
+        self.apps_page = AppsPage(self)
+        self.engine_page = EnginePage(self)
+        for name, page in (("chat", self.chat_page), ("models", self.models_page), ("map", self.map_page),
+                           ("apps", self.apps_page), ("serve", self.build_serve_page()),
+                           ("engine", self.engine_page)):
+            self.stack.add_named(page, name)
 
-        self.stack = Adw.ViewStack()
+        self.rail = Rail(self)
+        self.readings = Readings(self)
+        self.right = Adw.OverlaySplitView(content=self.stack, sidebar_position=Gtk.PackType.END,
+                                          min_sidebar_width=290, max_sidebar_width=290, sidebar=Gtk.ScrolledWindow(
+                                              child=self.readings, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.left = Adw.OverlaySplitView(content=self.right, sidebar=self.rail, min_sidebar_width=250,
+                                         max_sidebar_width=280)
+        self.toasts = Adw.ToastOverlay(child=self.left)
+        view = Adw.ToolbarView(content=self.toasts)
         header = Adw.HeaderBar()
-        header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
-        toolbar.add_top_bar(header)
-        toolbar.set_content(self.stack)
-
-        self.model_names = Gtk.StringList()
-        self.picker = Gtk.DropDown(model=self.model_names, tooltip_text="Model to load")
-        self.picker.set_size_request(330, -1)
-        self.picker.connect("notify::selected", self.on_model_picked)
-        self.load_button = Gtk.Button(label="Load")
-        self.load_button.add_css_class("suggested-action")
-        self.load_button.connect("clicked", self.on_load_clicked)
-        header.pack_start(self.picker)
-        header.pack_start(self.load_button)
-
+        self.tabs = self.build_tabs(icons=False)
+        header.set_title_widget(self.tabs)
+        for split, pack, icon, tip in ((self.left, header.pack_start, "sidebar-show-symbolic", "Models and chats (F9)"),
+                                       (self.right, header.pack_end, "sidebar-show-right-symbolic", "Readings (F10)")):
+            toggle = Gtk.ToggleButton(icon_name=icon, tooltip_text=tip)
+            split.bind_property("show-sidebar", toggle, "active",
+                                GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+            pack(toggle)
         menu = Gio.Menu()
-        menu.append("Refresh models", "win.refresh")
-        menu.append("Add model folder…", "win.add-folder")
-        menu.append("Open server run folder", "win.open-run")
-        menu.append("About InferSSD Studio", "win.about")
+        for entries in ((("New chat", "win.new-chat"),),
+                        (("Refresh models", "win.refresh"), ("Add model folder…", "win.add-folder"),
+                         ("Open server run folder", "win.open-run"), ("Engine's own chat page", "win.web-chat")),
+                        (("Preferences", "win.preferences"), ("About InferSSD Studio", "win.about"))):
+            section = Gio.Menu()
+            for text, action in entries:
+                section.append(text, action)
+            menu.append_section(None, section)
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu"))
-        self.status = Gtk.Label(label="No model loaded")
-        header.pack_end(self.status)
-        for name, handler in (("refresh", self.refresh_models), ("add-folder", self.on_add_folder),
-                              ("open-run", self.on_open_run), ("about", self.on_about),
-                              ("show-chat", lambda: self.stack.set_visible_child_name("chat")),
-                              ("show-serve", lambda: self.stack.set_visible_child_name("serve"))):
-            action = Gio.SimpleAction.new(name, None)
-            action.connect("activate", lambda *_, h=handler: h())
-            self.add_action(action)
-        # Tab shortcuts in the capture phase: the chat page would otherwise take the keys while it has focus.
-        tabs = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        for keys, action in (("<Control>1", "win.show-chat"), ("<Control>2", "win.show-serve")):
-            tabs.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(keys),
-                                           action=Gtk.NamedAction.new(action)))
-        self.add_controller(tabs)
-
-        self.stack.add_titled_with_icon(self.build_chat_page(), "chat", "Chat", "chat-message-new-symbolic")
-        self.stack.add_titled_with_icon(self.build_serve_page(), "serve", "Serve", "network-server-symbolic")
+        view.add_top_bar(header)
+        self.small_tabs = self.build_tabs(icons=True)
+        self.small_tabs.set_halign(Gtk.Align.CENTER)
+        self.small_tabs.set_margin_bottom(6)
+        self.small_tabs.set_visible(False)
+        view.add_bottom_bar(self.small_tabs)
+        self.set_content(view)
+        for condition, setters in (
+                ("max-width: 1120px", ((self.right, "collapsed", True), (self.right, "show-sidebar", False))),
+                ("max-width: 800px", ((self.right, "collapsed", True), (self.right, "show-sidebar", False),
+                                      (self.left, "collapsed", True), (self.left, "show-sidebar", False),
+                                      (self.tabs, "visible", False), (self.small_tabs, "visible", True)))):
+            narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(condition))
+            for target, name, value in setters:
+                narrow.add_setter(target, name, value)
+            self.add_breakpoint(narrow)
 
         self.connect("close-request", self.on_close_request)
         GLib.timeout_add(200, self.flush_log)
-        self.refresh_models()
-        self.update_api_rows()
-        if not self.update_engine_row():
-            self.toast("inferssd was not found: install it, or choose its folder on the Serve tab", timeout=8)
+        GLib.timeout_add(250, self.sample)
+        self.show_page("chat")
+        self.rail.show_chats()
+        self.show_usage()
+        self.follow_engine()
+        self.show_downloads()
+        self.load_token()
+        self.refresh_models(first=True)
+        if not self.installation():
+            self.toast("inferssd was not found: install it, or choose its folder, on the Engine page", timeout=8)
+        elif self.settings.check_updates:
+            self.engine_page.on_check(quiet=True)
+
+    # ---------------------------------------------------------------- frame
+
+    def add_actions(self):
+        actions = [("refresh", lambda: self.refresh_models(tell=True)), ("add-folder", self.on_add_folder),
+                   ("open-run", self.on_open_run), ("about", self.on_about), ("new-chat", self.new_chat),
+                   ("web-chat", self.on_web_chat), ("preferences", self.on_preferences),
+                   ("left", lambda: self.left.set_show_sidebar(not self.left.get_show_sidebar())),
+                   ("right", lambda: self.right.set_show_sidebar(not self.right.get_show_sidebar()))]
+        actions += [(f"show-{name}", lambda n=name: self.show_page(n)) for name, _, _ in self.PAGES]
+        for name, handler in actions:
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_, h=handler: h())
+            self.add_action(action)
+        for name, handler in (("show-model", self.on_show_model), ("copy-command", self.on_copy_command),
+                              ("trash-model", self.on_trash_model), ("rename-chat", self.on_rename_chat),
+                              ("copy-chat", self.on_copy_chat), ("delete-chat", self.on_delete_chat)):
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            action.connect("activate", lambda _, value, h=handler: h(value.get_string()))
+            self.add_action(action)
+        # In the capture phase, so that a text field with the focus does not take them.
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        pairs = [(f"<Control>{i}", f"show-{name}") for i, (name, _, _) in enumerate(self.PAGES, 1)]
+        for trigger, name in pairs + [("<Control>n", "new-chat"), ("<Control>comma", "preferences"), ("F9", "left"),
+                                      ("F10", "right"), ("F5", "refresh")]:
+            keys.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(trigger),
+                                           action=Gtk.NamedAction.new(f"win.{name}")))
+        self.add_controller(keys)
+
+    def build_tabs(self, icons):
+        group = Adw.ToggleGroup(css_classes=["round"])
+        for number, (name, title, icon) in enumerate(self.PAGES, 1):
+            toggle = Adw.Toggle(name=name, tooltip=f"{title} (Ctrl+{number})" if icons else f"Ctrl+{number}")
+            if icons:
+                toggle.set_icon_name(icon)
+            else:
+                toggle.set_label(title)
+            group.add(toggle)
+        group.connect("notify::active-name", lambda g, _: self.show_page(g.get_active_name()))
+        return group
+
+    def show_page(self, name):
+        if name == self.stack.get_visible_child_name() and name == self.tabs.get_active_name():
+            return
+        self.stack.set_visible_child_name(name)
+        self.tabs.set_active_name(name)
+        self.small_tabs.set_active_name(name)
+        if self.left.get_collapsed():
+            self.left.set_show_sidebar(False)
+        if name in ("map", "apps", "engine"):
+            {"map": self.map_page, "apps": self.apps_page, "engine": self.engine_page}[name].refresh()
+
+    def set_update_mark(self, available):
+        """Mark the Engine tab when there is an update."""
+        for group in (self.tabs, self.small_tabs):
+            toggle = group.get_toggle_by_name("engine")
+            toggle.set_tooltip("An update is available" if available else "Ctrl+6")
+            if group is self.tabs:
+                toggle.set_label("Engine •" if available else "Engine")
+
+    def sample(self):
+        self.map.update()
+        if self.usage.update():
+            self.show_usage()
+        self.readings.sample()
+        if self.stack.get_visible_child_name() == "map":
+            self.map_page.sample()
+        return True
+
+    def on_dark(self, *_):
+        self.styles.load_from_string(style.css())
+
+    def set_setting(self, name, value):
+        setattr(self.settings, name, value)
+        self.settings.save()
+        if name == "drive_map":
+            self.readings.refresh()
+            self.update_banner()
+
+    def on_preferences(self):
+        self.preferences = PreferencesDialog(self)
+        self.preferences.connect("closed", lambda _: setattr(self, "preferences", None))
+        self.preferences.present(self)
 
     # ---------------------------------------------------------------- pages
-
-    def build_chat_page(self):
-        self.chat_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        load = Gtk.Button(label="Load Model", halign=Gtk.Align.CENTER)
-        load.add_css_class("pill")
-        load.add_css_class("suggested-action")
-        load.connect("clicked", self.on_load_clicked)
-        empty = Adw.StatusPage(icon_name="drive-harddisk-solidstate-symbolic", title="No model loaded",
-                               description="Pick a model in the header bar and load it. Its experts stay on "
-                                           "the SSD; inferssd reads the ones each token needs.", child=load)
-        self.chat_stack.add_named(empty, "empty")
-        self.loading_page = Adw.StatusPage(title="Loading…", child=Adw.Spinner(width_request=48, height_request=48),
-                                           description="Indexing the experts and loading the dense weights.")
-        self.chat_stack.add_named(self.loading_page, "loading")
-        show_log = Gtk.Button(label="Show Log", halign=Gtk.Align.CENTER)
-        show_log.add_css_class("pill")
-        show_log.connect("clicked", lambda _: self.stack.set_visible_child_name("serve"))
-        self.failed_page = Adw.StatusPage(icon_name="dialog-error-symbolic", title="The model did not load",
-                                          child=show_log)
-        self.chat_stack.add_named(self.failed_page, "failed")
-        return self.chat_stack
 
     def build_serve_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -161,37 +276,27 @@ class Window(Adw.ApplicationWindow):
             api.add(row)
         page.add(api)
 
-        engine = Adw.PreferencesGroup(title="inferssd",
-                                      description="The inferssd that runs the models: its installer's, or a source "
-                                                  "checkout set up with .venv and engine-resources.json. DeepSeek-V2 "
-                                                  "and Gemma 4 need the inferssd-gemma4 fork.")
-        self.engine_row = Adw.ActionRow(title="Location", subtitle_selectable=True)
-        automatic = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER,
-                               tooltip_text="Find it automatically")
-        automatic.add_css_class("flat")
-        automatic.connect("clicked", lambda _: self.set_inferssd(""))
-        choose = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
-        choose.connect("clicked", lambda _: self.on_choose_inferssd())
-        self.engine_row.add_suffix(automatic)
-        self.engine_row.add_suffix(choose)
-        engine.add(self.engine_row)
-        page.add(engine)
-
         s = self.settings
         server = Adw.PreferencesGroup(title="Server Settings",
                                       description="These apply when the model is loaded or reloaded.")
         self.port_row = Adw.SpinRow.new_with_range(1024, 65535, 1)
         self.port_row.set_title("Port")
         self.port_row.set_value(s.port)
-        self.context_row = Adw.SpinRow.new_with_range(512, 262144, 512)
+        self.context_row = Adw.SpinRow.new_with_range(0, 1048576, 1024)
         self.context_row.set_title("Context length")
-        self.context_row.set_subtitle("Tokens of conversation the server keeps; more uses more RAM")
+        self.context_row.set_subtitle("Tokens of conversation the server keeps; more uses more RAM. 0 takes "
+                                      "as many as inferssd finds memory for")
         self.context_row.set_value(s.context)
         self.limit_row = Adw.SwitchRow(title="Limit memory", active=s.memory_limit,
                                        subtitle="Without a limit the expert cache uses the RAM that is free")
         self.memory_row = Adw.SpinRow.new_with_range(2, 256, 1)
         self.memory_row.set_title("Memory limit (GiB)")
         self.memory_row.set_value(s.memory_gib)
+        self.headroom_row = Adw.SpinRow.new_with_range(0, 256, 1)
+        self.headroom_row.set_title("Memory kept free (GiB)")
+        self.headroom_row.set_subtitle("RAM the expert cache leaves for the rest of the model; 0 sizes it "
+                                       "for the model on a CPU-only engine")
+        self.headroom_row.set_value(s.headroom_gib)
         self.threads_row = Adw.SpinRow.new_with_range(0, CPUS, 1)
         self.threads_row.set_title("CPU threads")
         self.threads_row.set_subtitle("0 lets inferssd choose for this machine")
@@ -199,6 +304,9 @@ class Window(Adw.ApplicationWindow):
         self.cache_row = Adw.SwitchRow(title="Disk prompt cache", active=s.prompt_cache,
                                        subtitle="Keeps prompt state across restarts; writes up to 16 GiB "
                                                 "a model to the system drive")
+        self.vision_row = Adw.SwitchRow(title="Image input", active=s.vision,
+                                        subtitle="For models downloaded with their image file (mmproj); uses more "
+                                                 "memory")
         self.key_row = Adw.PasswordEntryRow(title="API key (optional)", text=s.api_key)
         generate = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER,
                               tooltip_text="Generate a key")
@@ -206,10 +314,18 @@ class Window(Adw.ApplicationWindow):
         generate.connect("clicked", lambda _: self.key_row.set_text("sk-" + secrets.token_urlsafe(24)))
         self.key_row.add_suffix(generate)
         self.key_row.add_suffix(copy_button(lambda: self.key_row.get_text(), self))
-        for row in (self.port_row, self.context_row, self.limit_row, self.memory_row, self.threads_row,
-                    self.cache_row, self.key_row):
+        for row in (self.port_row, self.context_row, self.limit_row, self.memory_row, self.headroom_row,
+                    self.threads_row, self.vision_row, self.cache_row, self.key_row):
             server.add(row)
         page.add(server)
+
+        self.usage_group = Adw.PreferencesGroup(title="Token Use", description="Requests to the model, counted on this "
+                                                "computer only.")
+        self.period = Gtk.DropDown.new_from_strings(["Today", "Last 7 days", "Last 30 days"])
+        self.period.set_valign(Gtk.Align.CENTER)
+        self.period.connect("notify::selected", lambda *_: self.show_usage())
+        self.usage_group.set_header_suffix(self.period)
+        self.usage_rows = Rows(self.usage_group)
 
         network = Adw.PreferencesGroup(title="Local Network",
                                        description="Other devices on your network reach the API through this "
@@ -221,6 +337,7 @@ class Window(Adw.ApplicationWindow):
         network.add(self.lan_switch)
         network.add(self.lan_port_row)
         page.add(network)
+        page.add(self.usage_group)
 
         example = Adw.PreferencesGroup(title="Example Request")
         copy_example = copy_button(lambda: self.example_buffer.get_text(*self.example_buffer.get_bounds(), False),
@@ -249,9 +366,10 @@ class Window(Adw.ApplicationWindow):
         logs.add(self.log_scroll)
         page.add(logs)
 
-        for row in (self.port_row, self.context_row, self.memory_row, self.threads_row, self.lan_port_row):
+        for row in (self.port_row, self.context_row, self.memory_row, self.headroom_row, self.threads_row,
+                    self.lan_port_row):
             row.connect("notify::value", self.on_setting_changed)
-        for row in (self.limit_row, self.cache_row, self.lan_switch):
+        for row in (self.limit_row, self.vision_row, self.cache_row, self.lan_switch):
             row.connect("notify::active", self.on_setting_changed)
         self.key_row.connect("changed", self.on_setting_changed)
         self.memory_row.set_sensitive(s.memory_limit)
@@ -259,190 +377,375 @@ class Window(Adw.ApplicationWindow):
 
     # ---------------------------------------------------------------- models
 
-    def refresh_models(self):
+    def refresh_models(self, first=False, tell=False):
+        """Search the model folders again; TELL names what is hidden, FIRST is the search at start."""
+        installation, folders = self.installation(), list(self.settings.model_dirs)
+
         def scan():
-            models = find_models(self.settings.model_dirs)
-            GLib.idle_add(self.show_models, models)
-        threading.Thread(target=scan, daemon=True).start()
+            support = installation.support() if installation else (SUPPORTED_ARCHITECTURES, False)
+            return support, find_models(folders)
 
-    def show_models(self, models):
-        self.models = [m for m in models if m.supported]
-        skipped = [m for m in models if not m.supported]
-        names = [f"{m.name}  ·  {m.size / 1e9:.1f} GB" for m in self.models] or ["No supported models found"]
-        chosen = next((i for i, m in enumerate(self.models) if m.path == self.settings.model), 0)
-        self.updating_models = True  # the list change selects its first item; keep the saved choice
-        self.model_names.splice(0, self.model_names.get_n_items(), names)
-        self.picker.set_selected(chosen)
-        self.updating_models = False
-        self.update_controls()
-        self.update_api_rows()
-        if skipped:
-            self.toast(f"Hidden: {', '.join(m.name for m in skipped)} (no routed experts; inferssd runs "
-                       "mixture-of-experts models only)", timeout=6)
-
-    def selected_model(self):
-        index = self.picker.get_selected()
-        return self.models[index] if 0 <= index < len(self.models) else None
-
-    def on_model_picked(self, *_):
-        model = self.selected_model()
-        if model and not self.updating_models and model.path != self.settings.model:
-            self.settings.model = model.path
-            self.settings.save()
-            self.update_banner()
-            self.update_api_rows()
-
-    def on_add_folder(self):
-        dialog = Gtk.FileDialog(title="Add a folder with GGUF models")
-
-        def chosen(dialog, result):
-            try:
-                folder = dialog.select_folder_finish(result)
-            except GLib.Error:
+        def done(result, error):
+            if error:
+                self.toast(f"The model folders could not be read: {error}", timeout=6)
                 return
-            path = folder.get_path()
-            if path and path not in self.settings.model_dirs:
-                self.settings.model_dirs.append(path)
-                self.settings.save()
-                self.refresh_models()
+            self.support = result[0]
+            self.show_models(result[1], tell)
+            self.models_page.load_speeds()
+            chosen = self.find_model(self.settings.model)
+            if first and self.settings.autoload and self.engine.state == "stopped" and chosen:
+                self.load_model(chosen)
 
-        dialog.select_folder(self, None, chosen)
+        background(scan, done)
 
-    # ---------------------------------------------------------------- inferssd
+    def show_models(self, models, tell=False):
+        self.models = [m for m in models if m.supported(*self.support)]
+        skipped = [m for m in models if not m.supported(*self.support)]
+        self.follow_engine()
+        if tell and skipped:
+            self.toast(f"Hidden: {', '.join(m.name for m in skipped)} (your inferssd does not run "
+                       f"{'it' if len(skipped) == 1 else 'them'} as a chat model)", timeout=6)
 
-    def update_engine_row(self):
-        found = find_inferssd(self.settings.inferssd_dir)
-        if found:
-            home = str(Path.home())
-            root = str(found.root)
-            self.engine_row.set_subtitle("~" + root[len(home):] if root.startswith(home + "/") else root)
-        else:
-            self.engine_row.set_subtitle("Not found: install inferssd, or choose its folder")
-        return found
-
-    def set_inferssd(self, folder):
-        self.settings.inferssd_dir = folder
-        self.settings.save()
-        if not self.update_engine_row() and not folder:
-            self.toast("No inferssd found automatically: choose its folder")
-
-    def on_choose_inferssd(self):
-        dialog = Gtk.FileDialog(title="Choose the inferssd folder")
-
-        def chosen(dialog, result):
-            try:
-                folder = dialog.select_folder_finish(result)
-            except GLib.Error:
-                return
-            path = folder.get_path()
-            if path and inferssd_at(path):
-                self.set_inferssd(path)
-            else:
-                self.toast("No inferssd in that folder: it needs venv/bin/inferssd or .venv/bin/inferssd, "
-                           "and engine-resources.json", timeout=6)
-
-        dialog.select_folder(self, None, chosen)
-
-    # ---------------------------------------------------------------- engine
-
-    def on_load_clicked(self, *_):
-        state = self.engine.state
-        if state in ("loading", "ready"):
-            threading.Thread(target=self.engine.stop, daemon=True).start()
-            return
-        model = self.selected_model()
-        if not model:
-            self.toast("No supported model to load: add a folder from the menu")
+    def load_model(self, model):
+        """Load MODEL, in place of the one that is loaded."""
+        if self.building:
+            self.toast("The engine is being built; load a model when that is done")
             return
         self.settings.model = model.path
         self.settings.save()
+        if self.engine.state in ("loading", "ready"):
+            self.next_model = model  # on_engine_state starts it once the other has stopped
+            threading.Thread(target=self.engine.stop, daemon=True).start()
+        elif self.engine.state == "stopping":
+            self.next_model = model
+        else:
+            self.start_model(model)
+        self.follow_engine()
+
+    def start_model(self, model):
         try:
             self.engine.start(model, self.settings)
         except (RuntimeError, OSError) as error:
             self.toast(str(error), timeout=6)
 
+    def eject(self):
+        self.next_model = None
+        if self.engine.state in ("loading", "ready"):
+            threading.Thread(target=self.engine.stop, daemon=True).start()
+
     def reload(self):
-        def run():
-            self.engine.stop()
-            GLib.idle_add(self.on_load_clicked)
-        threading.Thread(target=run, daemon=True).start()
+        self.load_model(self.selected_model() or self.engine.model)
+
+    def selected_model(self):
+        """The model that Load and the next start take: the last one chosen, or the first there is."""
+        return self.find_model(self.settings.model) or (self.models[0] if self.models else None)
+
+    def choose_model(self, model):
+        if model.path != self.settings.model:
+            self.settings.model = model.path
+            self.settings.save()
+            self.update_banner()
+            self.update_api_rows()
+            self.chat_page.refresh()
+            self.readings.refresh()
+
+    def choose_folder(self, title, done):
+        dialog = Gtk.FileDialog(title=title)
+
+        def chosen(dialog, result):
+            try:
+                path = dialog.select_folder_finish(result).get_path()
+            except GLib.Error:
+                return
+            if path:
+                done(path)
+
+        dialog.select_folder(self, None, chosen)
+
+    def on_add_folder(self):
+        self.choose_folder("Add a folder with GGUF models", self.add_folder)
+
+    def add_folder(self, path):
+        if path not in self.settings.model_dirs:
+            self.settings.model_dirs.append(path)
+            self.settings.save()
+        self.refresh_preferences()
+        self.refresh_models()
+
+    def refresh_preferences(self):
+        if self.preferences:
+            self.preferences.refresh()
+
+    def find_model(self, path):
+        return next((m for m in self.models if m.path == path), None)
+
+    def on_show_model(self, path):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(path)).open_containing_folder(self, None, None, None)
+
+    def on_copy_command(self, path):
+        installation = self.installation()
+        name = str(installation.launcher) if installation else "inferssd"
+        resources = [] if not installation or installation.released() else ["--resources", str(installation.resources)]
+        self.copy(shlex.join([name, "serve", "-m", path, *resources]))
+
+    def on_trash_model(self, path):
+        model = self.find_model(path)
+        if not model:
+            return
+        if self.engine.state not in ("stopped", "failed") and self.engine.model.path == path:
+            self.toast("Eject the model first")
+            return
+
+        def confirmed():
+            try:
+                for shard in model_shards(path):
+                    Gio.File.new_for_path(str(shard)).trash(None)
+            except GLib.Error as error:
+                self.toast(f"It could not be moved to the Trash: {error.message}", timeout=6)
+            self.refresh_models()
+
+        self.confirm(f"Move {model.title} to the Trash?", f"It takes {gigabytes(model.size)}. The space is free again "
+                     "when you empty the Trash.", "Move to Trash", confirmed)
+
+    # ---------------------------------------------------------------- downloads
+
+    def free_space(self, folder):
+        """The space on the drive that holds FOLDER, which need not exist yet; None when it cannot be told."""
+        folder = Path(folder)
+        while not folder.exists() and folder != folder.parent:
+            folder = folder.parent
+        try:
+            return shutil.disk_usage(folder)
+        except OSError:
+            return None
+
+    def set_download_dir(self, path):
+        self.settings.download_dir = path
+        self.settings.save()
+        self.refresh_preferences()
+        self.models_page.show_space()
+
+    def start_download(self, repository, variant, name, projector=None):
+        folder = self.settings.download_dir
+        self.downloads.add(repository, variant, name, folder, projector)
+        if folder not in self.settings.model_dirs:
+            self.settings.model_dirs.append(folder)
+            self.settings.save()
+        self.toast(f"Downloading {name} {variant.label}")
+
+    def queue_downloads(self):
+        """From the download threads: bring the page up to date once, however many calls arrive meanwhile."""
+        if not self.download_event:
+            self.download_event = True
+            GLib.idle_add(self.show_downloads)
+
+    def show_downloads(self):
+        self.download_event = False
+        states = [(id(d), d.state) for d in self.downloads.items]
+        if states != self.download_states:
+            self.download_states = states
+            self.models_page.show_downloads()
+        else:
+            self.models_page.show_progress()
+        self.rail.show_download()
+        running = self.downloads.active()
+        app = self.get_application()
+        if running and not self.inhibitor:
+            self.inhibitor = app.inhibit(self, Gtk.ApplicationInhibitFlags.SUSPEND, "Downloading a model")
+        elif not running and self.inhibitor:
+            app.uninhibit(self.inhibitor)
+            self.inhibitor = 0
+        return False
+
+    def on_downloaded(self, download):
+        self.toast(f"{download.name} is ready to load")
+        note = Gio.Notification.new(f"{download.name} is downloaded")
+        note.set_body("It is ready to load in InferSSD Studio.")
+        self.get_application().send_notification(None, note)
+        if not self.models:
+            self.settings.model = str(download.first_file())
+            self.settings.save()
+        self.refresh_models()
+        return False
+
+    # ---- the Hugging Face token, in the desktop's keyring
+
+    def token_schema(self):
+        return Secret.Schema.new(APP_ID, Secret.SchemaFlags.NONE, {"service": Secret.SchemaAttributeType.STRING})
+
+    def load_token(self):
+        if not Secret:
+            return
+
+        def done(_source, result):
+            try:
+                token = Secret.password_lookup_finish(result)
+            except GLib.Error:
+                return
+            if token:
+                self.hub_token = token
+
+        Secret.password_lookup(self.token_schema(), {"service": "huggingface.co"}, None, done)
+
+    def save_token(self, token):
+        self.hub_token = token
+        if not Secret:
+            self.toast("Kept until the app closes: this system has no keyring library")
+            return
+
+        def done(_source, result):
+            try:
+                (Secret.password_store_finish if token else Secret.password_clear_finish)(result)
+                self.toast("Token saved in your keyring" if token else "Token removed")
+            except GLib.Error as error:
+                self.toast(f"The keyring refused it, so it is kept until the app closes: {error.message}", timeout=6)
+
+        where = self.token_schema(), {"service": "huggingface.co"}
+        if token:
+            Secret.password_store(*where, Secret.COLLECTION_DEFAULT, "Hugging Face token for InferSSD Studio", token,
+                                  None, done)
+        else:
+            Secret.password_clear(*where, None, done)
+
+    # ---------------------------------------------------------------- inferssd
+
+    def installation(self):
+        return find_inferssd(self.settings.inferssd_dir)
+
+    def set_inferssd(self, folder):
+        self.settings.inferssd_dir = folder
+        self.settings.save()
+        self.engine_page.status = None  # it was about the other installation
+        self.set_update_mark(False)
+        self.engine_page.refresh()
+        if self.installation():
+            self.refresh_models()
+        elif not folder:
+            self.toast("No inferssd found automatically: choose its folder")
+
+    def on_choose_inferssd(self):
+        def chosen(path):
+            if inferssd_at(path):
+                self.set_inferssd(path)
+            else:
+                self.toast("No inferssd in that folder: it needs venv/bin/inferssd or .venv/bin/inferssd, "
+                           "and engine-resources.json", timeout=6)
+        self.choose_folder("Choose the inferssd folder", chosen)
+
+    def on_update_running(self, running, checkout):
+        """An update began or ended; a checkout's replaces the engine in use, so no model can load meanwhile."""
+        self.building = running and checkout
+        app = self.get_application()
+        if running:
+            self.update_inhibitor = app.inhibit(self, Gtk.ApplicationInhibitFlags.SUSPEND, "Building inferssd")
+        elif self.update_inhibitor:
+            app.uninhibit(self.update_inhibitor)
+
+    def drive_speed(self):
+        """The fastest read inferssd measured of this machine's drives, bytes a second, or 0."""
+        if not hasattr(self, "_drive_speed"):
+            self._drive_speed = max((speed for _, speed in drives(machine())), default=0)
+        return self._drive_speed
+
+    # ---------------------------------------------------------------- engine
 
     def on_engine_state(self, state, detail):
-        self.status.remove_css_class("status-ready")
-        self.status.remove_css_class("status-busy")
-        self.status.remove_css_class("status-failed")
+        engine = self.engine
         if state == "loading":
-            self.status.set_label(f"Loading {detail}…")
-            self.status.add_css_class("status-busy")
-            self.loading_page.set_title(f"Loading {detail}")
-            self.chat_stack.set_visible_child_name("loading")
-        elif state == "ready":
-            self.status.set_label(f"● {detail}")
-            self.status.add_css_class("status-ready")
-            self.show_chat()
-            self.toast("Model loaded. The API is serving it too.")
-        elif state == "stopping":
-            self.status.set_label("Stopping…")
-            self.status.add_css_class("status-busy")
+            self.usage.speed = None  # it was another model's
+            layers = expert_layers(engine.model.path) if engine.model.experts and engine.settings.drive_map else []
+            self.map.reset(engine.run_dir / "native-events.jsonl" if layers else None, layers,
+                           engine.model.experts if layers else 0)
         elif state == "failed":
-            self.status.set_label("Load failed")
-            self.status.add_css_class("status-failed")
-            self.failed_page.set_description(detail)
-            self.chat_stack.set_visible_child_name("failed")
-        else:
-            self.status.set_label("No model loaded")
-            self.chat_stack.set_visible_child_name("empty")
-            if self.web:
-                self.web.load_uri("about:blank")
-        self.update_controls()
+            toast = Adw.Toast(title="The model did not load", button_label="Show log", action_name="win.show-serve")
+            self.toasts.add_toast(toast)
+        if state in ("stopped", "failed"):
+            following, self.next_model = self.next_model, None
+            if self.closing:
+                self.close_now()
+                return False
+            if following:
+                self.start_model(following)
+        self.follow_engine()
+        return False
+
+    def follow_engine(self):
+        """Bring every part that shows the engine's state, or the models there are, up to date."""
+        self.rail.show_models()
+        self.rail.show_apps()
+        self.chat_page.refresh()
+        self.readings.refresh()
+        self.map_page.refresh()
+        self.apps_page.refresh()
+        self.engine_page.refresh()
+        self.models_page.refresh()
         self.update_api_rows()
         self.update_banner()
-        if self.closing and state in ("stopped", "failed"):
-            self.close_now()
-        return False
 
-    def update_controls(self):
-        state = self.engine.state
-        self.load_button.set_label({"loading": "Cancel", "ready": "Eject", "stopping": "Stopping…"}.get(state, "Load"))
-        self.load_button.set_sensitive(state != "stopping" and (state in ("loading", "ready") or bool(self.models)))
-        if state in ("loading", "ready"):
-            self.load_button.remove_css_class("suggested-action")
-        else:
-            self.load_button.add_css_class("suggested-action")
-        self.picker.set_sensitive(state in ("stopped", "failed"))
+    # ---------------------------------------------------------------- chats
 
-    # ---------------------------------------------------------------- chat
+    def new_chat(self):
+        self.show_page("chat")
+        self.chat_page.open(Chat())
+        self.rail.show_chats()
 
-    def show_chat(self):
-        if not self.web:
-            session = WebKit.NetworkSession.new(str(DATA_DIR / "web-data"), str(DATA_DIR / "web-cache"))
-            self.content_manager = WebKit.UserContentManager()
-            self.web = WebKit.WebView(network_session=session, user_content_manager=self.content_manager)
-            self.web.connect("decide-policy", self.on_decide_policy)
-            self.chat_stack.add_named(self.web, "web")
-        # The chat app keeps its settings in localStorage; give it the server's API key before it starts.
-        script = ("try{var k='LlamaCppWebui.config';var c=JSON.parse(localStorage.getItem(k)||'{}');"
-                  f"c.apiKey={json.dumps(self.engine.settings.api_key)};"
-                  "localStorage.setItem(k,JSON.stringify(c));}catch(e){}")
-        self.content_manager.remove_all_scripts()
-        self.content_manager.add_script(WebKit.UserScript.new(
-            script, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.START, None, None))
-        self.web.load_uri(f"http://127.0.0.1:{self.engine.settings.port}/")
-        self.chat_stack.set_visible_child_name("web")
+    def open_chat(self, chat):
+        self.show_page("chat")
+        if chat is not self.chat_page.chat:
+            self.chat_page.open(chat)
+            self.rail.show_chats()
 
-    def on_decide_policy(self, _view, decision, kind):
-        # Links out of the chat open in the default browser.
-        if kind not in (WebKit.PolicyDecisionType.NAVIGATION_ACTION, WebKit.PolicyDecisionType.NEW_WINDOW_ACTION):
-            return False
-        action = decision.get_navigation_action()
-        uri = action.get_request().get_uri()
-        local = uri.startswith((f"http://127.0.0.1:{self.engine.settings.port}", "about:", "blob:", "data:"))
-        clicked = action.get_navigation_type() == WebKit.NavigationType.LINK_CLICKED
-        if not local and uri.startswith("http") and (clicked or kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION):
-            Gtk.UriLauncher.new(uri).launch(self, None, None, None)
-            decision.ignore()
-            return True
-        return False
+    def find_chat(self, id_):
+        return next((c for c in self.chats.items if c.id == id_), None)
+
+    def on_rename_chat(self, id_):
+        chat = self.find_chat(id_)
+        entry = Gtk.Entry(text=chat.name(), activates_default=True)
+        dialog = Adw.AlertDialog(heading="Rename the chat", extra_child=entry, default_response="go",
+                                 close_response="keep")
+        dialog.add_response("keep", "Cancel")
+        dialog.add_response("go", "Rename")
+        dialog.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED)
+
+        def answered(_, response):
+            if response == "go":
+                chat.title = entry.get_text().strip()
+                self.chat_page.save(chat, touch=False)
+
+        dialog.connect("response", answered)
+        dialog.present(self)
+
+    def on_copy_chat(self, id_):
+        self.copy(self.find_chat(id_).markdown())
+
+    def on_delete_chat(self, id_):
+        chat = self.find_chat(id_)
+
+        def confirmed():
+            try:
+                self.chats.delete(chat)
+            except OSError as error:
+                self.toast(f"The chat could not be deleted: {error}", timeout=6)
+                return
+            if self.chat_page.answering is chat:
+                self.chat_page.stop()
+            if self.chat_page.chat is chat:
+                self.chat_page.open(Chat())
+            self.rail.show_chats()
+
+        self.confirm("Delete this chat?", f"“{chat.name()}” cannot be brought back.", "Delete", confirmed)
+
+    def on_web_chat(self):
+        """The chat page built into the engine, which earlier versions of Studio used and which keeps those chats."""
+        if self.engine.state != "ready":
+            self.toast("Load a model first: the engine serves this page")
+            return
+        try:
+            from webchat import WebChat
+        except (ImportError, ValueError):
+            self.open_uri(f"http://127.0.0.1:{self.engine.settings.port}/")
+            return
+        WebChat(self).present()
 
     # ---------------------------------------------------------------- serve
 
@@ -452,6 +755,16 @@ class Window(Adw.ApplicationWindow):
     def base_url(self):
         return f"http://127.0.0.1:{self.active_settings().port}/v1"
 
+    def model_id(self):
+        state = self.engine.state
+        model = self.engine.model if state in ("loading", "ready") else self.selected_model()
+        return model.name if model else "(none)"
+
+    def server(self):
+        """The running server, for the apps that connect to it."""
+        s = self.engine.settings
+        return Server(s.port, self.engine.model.name, self.engine.context or 8192, s.api_key)
+
     def on_setting_changed(self, *_):
         s = self.settings
         s.port = int(self.port_row.get_value())
@@ -459,7 +772,9 @@ class Window(Adw.ApplicationWindow):
         s.memory_limit = self.limit_row.get_active()
         s.memory_gib = int(self.memory_row.get_value())
         s.threads = int(self.threads_row.get_value())
+        s.headroom_gib = int(self.headroom_row.get_value())
         s.prompt_cache = self.cache_row.get_active()
+        s.vision = self.vision_row.get_active()
         s.api_key = self.key_row.get_text().strip()
         lan_changed = (s.lan, s.lan_port) != (self.lan_switch.get_active(), int(self.lan_port_row.get_value()))
         s.lan = self.lan_switch.get_active()
@@ -473,6 +788,16 @@ class Window(Adw.ApplicationWindow):
         self.update_api_rows()
         self.update_banner()
 
+    def show_usage(self):
+        """Token use, on the Server page and beside the meters."""
+        clients = self.usage.total((1, 7, 30)[self.period.get_selected()])
+        rows = [row(name, f"{count(use.requests)} request{'s' * (use.requests != 1)} · {count(use.read)} tokens read"
+                          f"{f' ({use.cached / use.read:.0%} from cache)' if use.read else ''}"
+                          f" · {count(use.written)} written")
+                for name, use in sorted(clients.items(), key=lambda c: -(c[1].read + c[1].written))]
+        self.usage_rows.show(rows or [row("Nothing yet", "Each program that asks the model something is listed here")])
+        self.readings.show_usage()
+
     def update_banner(self):
         running = self.engine.state in ("loading", "ready")
         self.banner.set_revealed(running and self.settings.server_key() != self.engine.settings.server_key())
@@ -480,8 +805,7 @@ class Window(Adw.ApplicationWindow):
     def update_api_rows(self):
         s = self.active_settings()
         state = self.engine.state
-        model = self.engine.model if state in ("loading", "ready") else self.selected_model()
-        model_id = model.name if model else "(none)"
+        model_id = self.model_id()
         self.state_row.set_subtitle({
             "ready": "Serving", "loading": "Loading the model…", "stopping": "Stopping…",
             "failed": "The last load failed; see the log below",
@@ -528,6 +852,57 @@ class Window(Adw.ApplicationWindow):
     def toast(self, text, timeout=3):
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=timeout))
 
+    def confirm(self, heading, body, action, confirmed, keep="Cancel", destructive=True):
+        dialog = Adw.AlertDialog(heading=heading, body=body, default_response="keep", close_response="keep")
+        dialog.add_response("keep", keep)
+        dialog.add_response("go", action)
+        dialog.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE if destructive
+                                       else Adw.ResponseAppearance.SUGGESTED)
+        dialog.connect("response", lambda _, response: confirmed() if response == "go" else None)
+        dialog.present(self)
+
+    def copy(self, text):
+        self.get_clipboard().set(text)
+        self.toast("Copied")
+
+    def copy_button(self, get_text, tooltip="Copy"):
+        button = copy_button(get_text, self)
+        button.set_tooltip_text(tooltip)
+        return button
+
+    def open_uri(self, uri):
+        Gtk.UriLauncher.new(uri).launch(self, None, None, None)
+
+    def apply_theme(self):
+        scheme = {"light": Adw.ColorScheme.FORCE_LIGHT, "dark": Adw.ColorScheme.FORCE_DARK}
+        Adw.StyleManager.get_default().set_color_scheme(scheme.get(self.settings.theme, Adw.ColorScheme.DEFAULT))
+
+    def on_export_log(self):
+        path = self.engine.server_log_path()
+        if path:
+            name = f"inferssd-{self.engine.run_dir.name}-{path.name}"
+        else:
+            logs = sorted((DATA_DIR / "runs").glob("*.launcher.log"))
+            if not logs:
+                self.toast("No server has run yet")
+                return
+            path, name = logs[-1], f"inferssd-{logs[-1].name}"
+        dialog = Gtk.FileDialog(title="Export the server log", initial_name=name)
+
+        def chosen(dialog, result):
+            try:
+                target = dialog.save_finish(result).get_path()
+            except GLib.Error:
+                return
+            try:
+                shutil.copyfile(path, target)
+                self.toast(f"Saved to {tilde(target)}. Look it over before you share it: it can name your folders",
+                           timeout=8)
+            except OSError as error:
+                self.toast(f"The log could not be saved: {error}", timeout=6)
+
+        dialog.save(self, None, chosen)
+
     def on_open_run(self):
         folder = self.engine.run_dir or DATA_DIR / "runs"
         if folder.exists():
@@ -539,8 +914,7 @@ class Window(Adw.ApplicationWindow):
         about = Adw.AboutDialog(
             application_name="InferSSD Studio", application_icon=APP_ID, version=VERSION, developer_name="hammedrz",
             comments="Chat with and serve mixture-of-experts models whose experts stay on the SSD.\n\n"
-                     "An unofficial app, not affiliated with WiCi AI, the authors of InferSSD. The Chat tab is "
-                     "llama.cpp's chat app, served by inferssd.",
+                     "An unofficial app, not affiliated with WiCi AI, the authors of InferSSD.",
             website=WEBSITE, issue_url=WEBSITE + "/issues", license_type=Gtk.License.MIT_X11,
             copyright="© 2026 hammedrz")
         about.add_link("inferssd-gemma4 fork", "https://github.com/hammedrz/inferssd-gemma4")
@@ -554,12 +928,24 @@ class Window(Adw.ApplicationWindow):
             dialog.force_close()
         self.close()
 
+    def stop_update_and_close(self):
+        if self.engine_page.update:
+            self.engine_page.on_cancel()
+            self.engine_page.update = None
+        self.close()
+
     def on_close_request(self, _window):
+        self.downloads.stop_all()
+        self.chat_page.stop()
+        if self.engine_page.update and not self.closing:
+            self.confirm("Stop the engine update?", "The engine is still being built.", "Stop and Close",
+                         self.stop_update_and_close, keep="Keep Building")
+            return True
         if self.engine.state in ("loading", "ready", "stopping"):
             # Stop the server first; on_engine_state closes the window once it has.
             if not self.closing:
                 self.closing = True
-                self.status.set_label("Stopping the server…")
+                self.toast("Stopping the server…", timeout=0)
                 threading.Thread(target=self.engine.stop, daemon=True).start()
             return True
         return False
@@ -572,16 +958,11 @@ class App(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
-        provider = Gtk.CssProvider()
-        provider.load_from_string(CSS)
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         # The icon beside this file, for runs from a clone without install.sh.
         Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(str(Path(__file__).resolve().parent))
         Gtk.Window.set_default_icon_name(APP_ID)
         for sig in (signal.SIGINT, signal.SIGTERM):
             GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.on_signal)
-        self.set_accels_for_action("win.refresh", ["F5"])
 
     def do_activate(self):
         if not self.window:
